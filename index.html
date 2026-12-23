@@ -100,8 +100,13 @@ function buildPoints(){
   points=[];
   const add=(x,y,z,r,gr,ang,size)=>{
     const pIdx=(Math.random()*PHRASES.length)|0;
-    points.push({x,y,z,r,gr,lang:PHRASES[pIdx][0],phrase:PHRASES[pIdx][1],pIdx,
-      ang,size:size||rnd(8,11),delay:0,seed:Math.random()*6.28});
+    // break the parallel grouping: every phrase gets its own tilt,
+    // a few flip almost vertical, sizes vary too
+    const tilt=rnd(-.6,.6)+(Math.random()<.12?rnd(-1.2,1.2):0);
+    points.push({x:x+rnd(-.004,.004),y:y+rnd(-.004,.004),z:z+rnd(-.004,.004),
+      r,gr,lang:PHRASES[pIdx][0],phrase:PHRASES[pIdx][1],pIdx,
+      ang:ang+tilt,size:(size||rnd(8,11))*rnd(.8,1.25),
+      delay:0,seed:Math.random()*6.28});
   };
   const bloomY=0.34;
   // ---- petals, layer by layer (inner -> outer) ----
