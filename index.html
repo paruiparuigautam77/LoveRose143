@@ -28,7 +28,7 @@
   <span id="found"></span>
   <button id="bloom">↻ Bloom again</button>
 </div>
-<div id="hint">Every petal, leaf and the stem is “I love you” in many languages · pinch / scroll to zoom · drag to look closer</div>
+<div id="hint">Every petal, leaf and the stem is “I love you” in many languages · drag to rotate in 3D · pinch / scroll to zoom</div>
 <script>
 'use strict';
 /* A rose drawn entirely from the words "I love you" in many languages.
@@ -86,9 +86,9 @@ const PHRASES=[
  ['Maya','In k’aatech'],['Aymara','Munasqawa'],['Mapudungun','Piwkeyu'],
  ['Rapa Nui','Hanga rahi au ki a koe'],['Chamorro','Hu guaiya hao'],['Marshallese','Iakwe eok'],
 ];
-const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+const cv=document.getElementById('c');
 let W,H,DPR,points=[],start=performance.now()-(+new URLSearchParams(location.search).get('t')||0)*1000;
-let view={s:1,x:0,y:0},highlight='';
+let view={s:1,yaw:-0.35,pitch:0.18,vyaw:0,vpitch:0},highlight='',highlightIdx=-1;
 const rnd=(a,b)=>a+Math.random()*(b-a);
 
 /* paint a rose silhouette offscreen, then sample it into text points */
@@ -131,7 +131,7 @@ function buildPoints(){
   }
   const img=g.getImageData(0,0,S,S).data;
   points=[];
-  const step=10;
+  const step=8;
   for(let y=0;y<S;y+=step)for(let x=0;x<S;x+=step){
     const i=(y*S+x)*4,r=img[i],gr=img[i+1];
     if(r<40&&gr<40)continue;
@@ -142,9 +142,13 @@ function buildPoints(){
       if(rad>edge)continue;
       if(Math.sin(rad*.055+th*3)>0.86)continue; // petal fold gaps
     }
-    const [lang,phrase]=PHRASES[(Math.random()*PHRASES.length)|0];
+    const pIdx=(Math.random()*PHRASES.length)|0;
+    const [lang,phrase]=PHRASES[pIdx];
     const d=Math.hypot(jx-cx,jy-cy)/S;
-    points.push({x:jx/S-.5,y:jy/S-.5,r,gr,lang,phrase,
+    const radN=Math.hypot(jx-cx,(jy-cy)/.92)/260;
+    const z=r>gr?Math.max(0,1-radN*radN)*.42+Math.sin(radN*22)*.018
+                 :(jx-cx)/S*.35;
+    points.push({x:jx/S-.5,y:jy/S-.5,z,r,gr,lang,phrase,pIdx,
       ang:Math.atan2(jy-cy,jx-cx)+Math.PI/2+rnd(-.35,.35),
       size:rnd(8,11),delay:d*1.4+rnd(0,.5),seed:Math.random()*6.28});
   }
@@ -156,54 +160,114 @@ function resize(){
 }
 addEventListener('resize',resize);resize();buildPoints();
 
-/* Pre-render the whole text-rose once into a sprite; per frame we only
-   blit it (sway/breathe/bloom), so it runs at full fps even on phones. */
-let sprite=null,hiSprite=null;
-function renderSprite(onlyLang){
-  const S=1500,c=document.createElement('canvas');c.width=c.height=S;
+/* True 3D: every phrase is a billboarded quad in WebGL, placed on a
+   domed rose surface. Drag to orbit, pinch/scroll to zoom. */
+const gl=cv.getContext('webgl',{antialias:true,alpha:false,preserveDrawingBuffer:true});
+function shader(type,src){const sh=gl.createShader(type);gl.shaderSource(sh,src);gl.compileShader(sh);return sh;}
+const prog=gl.createProgram();
+gl.attachShader(prog,shader(gl.VERTEX_SHADER,`
+  precision mediump float;
+  attribute vec3 pos; attribute vec3 col; attribute vec2 cell;
+  attribute float langId; attribute vec2 corner;
+  uniform float yaw,pitch,zoom,asp,time,bloom,hiId;
+  varying vec2 uv; varying vec3 vcol; varying float vhi;
+  void main(){
+    vec3 p=pos;
+    p*=0.82+0.18*bloom;
+    p.x+=sin(time*0.8+p.y*2.0)*0.008;
+    float cy=cos(yaw),sy=sin(yaw),cp=cos(pitch),sp=sin(pitch);
+    p=vec3(p.x*cy+p.z*sy,p.y,-p.x*sy+p.z*cy);
+    p=vec3(p.x,p.y*cp-p.z*sp,p.y*sp+p.z*cp);
+    float dist=2.6/zoom;
+    float k=1.9/(dist-p.z);
+    gl_Position=vec4(p.x*k/asp,p.y*k,0.0,1.0);
+    uv=cell+vec2(corner.x*0.5+0.5,0.5-corner.y*0.5)*vec2(0.125,0.0625);
+    vcol=col; vhi=(hiId>=0.0&&abs(langId-hiId)<0.5)?1.0:0.0;
+    gl_PointSize=1.0;
+  }`));
+gl.attachShader(prog,shader(gl.FRAGMENT_SHADER,`
+  precision mediump float;
+  uniform sampler2D tex; uniform float bloom;
+  varying vec2 uv; varying vec3 vcol; varying float vhi;
+  void main(){
+    float a=texture2D(tex,uv).a;
+    if(a<0.04)discard;
+    vec3 c=mix(vcol,vec3(1.0,0.9,0.55),vhi);
+    gl_FragColor=vec4(c,a*bloom);
+  }`));
+gl.linkProgram(prog);gl.useProgram(prog);
+const U=n=>gl.getUniformLocation(prog,n);
+/* phrase texture atlas: 8 cols x 16 rows */
+function makeAtlas(){
+  const c=document.createElement('canvas');c.width=2048;c.height=768;
   const g=c.getContext('2d');
-  g.textAlign='center';g.textBaseline='middle';
-  for(const p of points){
-    const isHi=onlyLang&&p.lang.toLowerCase().includes(onlyLang);
-    if(onlyLang&&!isHi)continue;
-    let col;
-    if(p.gr>p.r)col=`rgba(${26+p.gr*.16|0},${88+p.gr*.38|0},48,.92)`;
-    else{const v=p.r/255;col=`rgba(${140+v*115|0},${26+v*70|0},${52+v*80|0},.95)`;}
-    g.save();
-    g.translate((p.x+.5)*S,(p.y+.5)*S);g.rotate(p.ang);
-    g.font=`${(p.size*S/900*(isHi?2.0:1)).toFixed(1)}px Georgia,serif`;
-    if(isHi){g.shadowColor='#ffd166';g.shadowBlur=16;col='#ffe9a8';}
-    g.fillStyle=col;g.fillText(p.phrase,0,0);
-    g.restore();
-  }
-  return c;
+  g.textAlign='center';g.textBaseline='middle';g.fillStyle='#fff';
+  PHRASES.forEach(([lang,phrase],i)=>{
+    const x=(i%8)*256+128,y=((i/8)|0)*48+24;
+    let size=30;g.font=`${size}px Georgia,serif`;
+    while(g.measureText(phrase).width>240&&size>10){size-=2;g.font=`${size}px Georgia,serif`;}
+    g.fillText(phrase,x,y);
+  });
+  const tex=gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D,tex);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,c);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
 }
+makeAtlas();
+/* build billboard quads (2 triangles per phrase) */
+let vertCount=0;
+function buildBuffers(){
+  const data=[];
+  for(const p of points){
+    let col;
+    if(p.gr>p.r)col=[(26+p.gr*.16)/255,(88+p.gr*.38)/255,48/255];
+    else{const v=p.r/255;col=[(140+v*115)/255,(26+v*70)/255,(52+v*80)/255];}
+    const cx=p.x*2.0,cy=-(p.y+.02)*2.0,cz=p.z;
+    const w=0.105*(p.size/9.5),h=w*0.19;
+    const cell=[(p.pIdx%8)*0.125,((p.pIdx/8)|0)*0.0625];
+    const corners=[[-w,-h],[w,-h],[-w,h],[w,h]];
+    const order=[0,1,2,2,1,3];
+    // rotate quad in its plane by petal angle
+    const ca=Math.cos(-p.ang),sa=Math.sin(-p.ang);
+    for(const oi of order){
+      const[ox,oy]=corners[oi];
+      data.push(cx+ox*ca-oy*sa,cy+ox*sa+oy*ca,cz,
+                col[0],col[1],col[2],cell[0],cell[1],p.pIdx,p.seed,
+                Math.sign(ox),Math.sign(oy));
+    }
+  }
+  vertCount=data.length/12;
+  const buf=gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW);
+  const stride=48;
+  const bind=(name,n,off)=>{const l=gl.getAttribLocation(prog,name);if(l<0)return;
+    gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,n,gl.FLOAT,false,stride,off);};
+  bind('pos',3,0);bind('col',3,12);bind('cell',2,24);bind('langId',1,32);bind('corner',2,40);
+}
+buildBuffers();
+gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+gl.disable(gl.DEPTH_TEST);
 function draw(now){
   requestAnimationFrame(draw);
-  if(!sprite)sprite=renderSprite('');
   const t=(now-start)/1000;
-  ctx.setTransform(DPR,0,0,DPR,0,0);
-  const bg=ctx.createRadialGradient(W/2,H*.42,60,W/2,H*.5,Math.max(W,H)*.75);
-  bg.addColorStop(0,'#2a0a18');bg.addColorStop(.55,'#140510');bg.addColorStop(1,'#050207');
-  ctx.fillStyle=bg;ctx.fillRect(0,0,W,H);
-  const bloom=Math.min(1,Math.max(0,t/2.4));
-  const ease=1-Math.pow(1-bloom,3);
-  const base=Math.min(W,H)*1.02*view.s*(0.82+0.18*ease)*(1+Math.sin(t*1.3)*.004);
-  ctx.save();
-  ctx.translate(W/2+view.x,H*.52+view.y+base*.42);
-  ctx.rotate(Math.sin(t*.8)*.012);
-  ctx.globalAlpha=ease;
-  ctx.drawImage(sprite,-base/2,-base*.92,base,base);
-  if(hiSprite)ctx.drawImage(hiSprite,-base/2,-base*.92,base,base);
-  ctx.restore();
-  ctx.font='11px Georgia,serif';ctx.textAlign='center';
-  for(let i=0;i<26;i++){
-    const ft=(t*.05+i/26)%1;
-    const x=(Math.sin(i*37.7)*.5+.5)*W+Math.sin(t+i)*26;
-    ctx.save();ctx.translate(x,ft*H);ctx.rotate(Math.sin(t*.7+i)*.8);
-    ctx.fillStyle=`rgba(255,110,140,${.5*(1-ft)})`;
-    ctx.fillText(PHRASES[i%PHRASES.length][1],0,0);ctx.restore();
-  }
+  if(!pointers.size){view.yaw+=view.vyaw;view.pitch+=view.vpitch;
+    view.vyaw*=.94;view.vpitch*=.94;
+    view.yaw+=Math.sin(t*.25)*.0006;}
+  view.pitch=Math.max(-1.1,Math.min(1.1,view.pitch));
+  cv.width=W*DPR;cv.height=H*DPR;
+  gl.viewport(0,0,cv.width,cv.height);
+  gl.clearColor(.05,.015,.045,1);gl.clear(gl.COLOR_BUFFER_BIT);
+  const bloom=Math.min(1,Math.max(0,t/2.2));
+  gl.uniform1f(U('yaw'),view.yaw);gl.uniform1f(U('pitch'),view.pitch);
+  gl.uniform1f(U('zoom'),view.s);gl.uniform1f(U('asp'),W/H);
+  gl.uniform1f(U('time'),t);
+  gl.uniform1f(U('bloom'),1-Math.pow(1-bloom,3));
+  gl.uniform1f(U('hiId'),highlightIdx);
+  gl.drawArrays(gl.TRIANGLES,0,vertCount);
 }
 requestAnimationFrame(draw);
 
@@ -214,7 +278,10 @@ cv.addEventListener('pointermove',e=>{
   if(!pointers.has(e.pointerId))return;
   const prev=pointers.get(e.pointerId);
   pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
-  if(pointers.size===1){view.x+=e.clientX-prev.x;view.y+=e.clientY-prev.y;}
+  if(pointers.size===1){
+    view.vyaw=(e.clientX-prev.x)*.005;view.vpitch=(e.clientY-prev.y)*.004;
+    view.yaw+=view.vyaw;view.pitch+=view.vpitch;
+  }
   else if(pointers.size===2){
     const[a,b]=[...pointers.values()];
     const d=Math.hypot(a.x-b.x,a.y-b.y);
@@ -228,13 +295,13 @@ cv.addEventListener('wheel',e=>{
   e.preventDefault();
   view.s=Math.min(6,Math.max(.6,view.s*(e.deltaY<0?1.12:0.89)));
 },{passive:false});
-cv.addEventListener('dblclick',()=>view={s:1,x:0,y:0});
+cv.addEventListener('dblclick',()=>view={s:1,yaw:-0.35,pitch:0.18,vyaw:0,vpitch:0});
 document.getElementById('bloom').onclick=()=>{start=performance.now();};
 document.getElementById('q').addEventListener('input',e=>{
   highlight=e.target.value.trim().toLowerCase();
   const hit=highlight&&PHRASES.find(([l])=>l.toLowerCase().includes(highlight));
   document.getElementById('found').textContent=hit?`${hit[0]}: “${hit[1]}” — glowing in the rose`:'';
-  hiSprite=highlight?renderSprite(highlight):null;
+  highlightIdx=hit?PHRASES.indexOf(hit):-1;
 });
 </script>
 </body>
