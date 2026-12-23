@@ -88,70 +88,103 @@ const PHRASES=[
 ];
 const cv=document.getElementById('c');
 let W,H,DPR,points=[],start=performance.now()-(+new URLSearchParams(location.search).get('t')||0)*1000;
-let view={s:1,yaw:-0.35,pitch:0.18,vyaw:0,vpitch:0},highlight='',highlightIdx=-1;
+let view={s:1,yaw:-0.35,pitch:0.55,vyaw:0,vpitch:0},highlight='',highlightIdx=-1;
 const rnd=(a,b)=>a+Math.random()*(b-a);
 
 /* paint a rose silhouette offscreen, then sample it into text points */
 function buildPoints(){
-  const S=900,off=document.createElement('canvas');off.width=off.height=S;
-  const g=off.getContext('2d');
-  const cx=S/2,cy=S*0.36;
-  // stem (green channel marker)
-  g.strokeStyle='rgb(0,180,0)';g.lineWidth=26;g.lineCap='round';
-  g.beginPath();g.moveTo(cx,cy+90);
-  g.bezierCurveTo(cx-40,S*0.62,cx+46,S*0.78,cx-6,S*0.97);g.stroke();
-  // leaves
-  const leaf=(x,y,ang,len)=>{
-    g.save();g.translate(x,y);g.rotate(ang);g.fillStyle='rgb(0,200,60)';
-    g.beginPath();g.moveTo(0,0);
-    g.quadraticCurveTo(len*.5,-len*.34,len,0);
-    g.quadraticCurveTo(len*.5,len*.34,0,0);g.fill();g.restore();
-  };
-  leaf(cx-16,S*0.66,-2.75,190);leaf(cx+22,S*0.78,-0.35,175);leaf(cx-10,S*0.86,-2.9,140);
-  // petals: layered rotated ellipses, red value = depth
-  const petal=(ang,dist,rx,ry,depth)=>{
-    g.save();g.translate(cx+Math.cos(ang)*dist,cy+Math.sin(ang)*dist*.92);
-    g.rotate(ang+Math.PI/2);
-    g.fillStyle=`rgb(${depth},0,0)`;
-    g.beginPath();g.ellipse(0,0,rx,ry,0,0,6.29);g.fill();g.restore();
-  };
-  for(let i=0;i<9;i++)petal(i/9*6.283+.3,150,118,150,120);          // outer
-  for(let i=0;i<8;i++)petal(i/8*6.283,108,96,122,165);
-  for(let i=0;i<7;i++)petal(i/7*6.283+.5,70,74,94,205);
-  for(let i=0;i<6;i++)petal(i/6*6.283+.2,38,52,66,238);
-  g.fillStyle='rgb(255,0,0)';
-  g.beginPath();g.ellipse(cx,cy,44,52,0,0,6.29);g.fill();          // heart
-  // sepals under bloom
-  g.fillStyle='rgb(0,150,40)';
-  for(let i=0;i<5;i++){
-    const a=Math.PI*(0.15+i*0.18);
-    g.save();g.translate(cx,cy+120);g.rotate(a);
-    g.beginPath();g.moveTo(0,0);g.quadraticCurveTo(16,70,0,120);
-    g.quadraticCurveTo(-16,70,0,0);g.fill();g.restore();
-  }
-  const img=g.getImageData(0,0,S,S).data;
+  /* Real rose anatomy, parametric 3D:
+     tight spiral bud in the centre, upright inner petals forming a cup,
+     outer petals opening and drooping back, sepals + calyx underneath,
+     curved stem with serrated leaves. Every point is one phrase. */
   points=[];
-  const step=8;
-  for(let y=0;y<S;y+=step)for(let x=0;x<S;x+=step){
-    const i=(y*S+x)*4,r=img[i],gr=img[i+1];
-    if(r<40&&gr<40)continue;
-    const jx=x+rnd(-3,3),jy=y+rnd(-3,3);
-    if(r>gr){ // scallop the outer edge into petals, shade in rings
-      const dx=jx-cx,dy=(jy-cy)/.92,rad=Math.hypot(dx,dy),th=Math.atan2(dy,dx);
-      const edge=238+Math.sin(th*7+1.3)*26+Math.sin(th*13)*10;
-      if(rad>edge)continue;
-      if(Math.sin(rad*.055+th*3)>0.86)continue; // petal fold gaps
-    }
+  const add=(x,y,z,r,gr,ang,size)=>{
     const pIdx=(Math.random()*PHRASES.length)|0;
-    const [lang,phrase]=PHRASES[pIdx];
-    const d=Math.hypot(jx-cx,jy-cy)/S;
-    const radN=Math.hypot(jx-cx,(jy-cy)/.92)/260;
-    const z=r>gr?Math.max(0,1-radN*radN)*.42+Math.sin(radN*22)*.018
-                 :(jx-cx)/S*.35;
-    points.push({x:jx/S-.5,y:jy/S-.5,z,r,gr,lang,phrase,pIdx,
-      ang:Math.atan2(jy-cy,jx-cx)+Math.PI/2+rnd(-.35,.35),
-      size:rnd(8,11),delay:d*1.4+rnd(0,.5),seed:Math.random()*6.28});
+    points.push({x,y,z,r,gr,lang:PHRASES[pIdx][0],phrase:PHRASES[pIdx][1],pIdx,
+      ang,size:size||rnd(8,11),delay:0,seed:Math.random()*6.28});
+  };
+  const bloomY=0.34;
+  // ---- petals, layer by layer (inner -> outer) ----
+  const layers=[
+    {n:5, r0:.012,len:.07,h:.34,open:.10,width:.66,shade:255},
+    {n:6, r0:.035,len:.11,h:.34,open:.26,width:.64,shade:242},
+    {n:8, r0:.065,len:.15,h:.31,open:.48,width:.62,shade:224},
+    {n:10,r0:.10, len:.19,h:.26,open:.72,width:.60,shade:200},
+    {n:12,r0:.14, len:.23,h:.19,open:.98,width:.58,shade:172},
+    {n:13,r0:.18, len:.26,h:.11,open:1.22,width:.56,shade:145},
+  ];
+  layers.forEach((L,li)=>{
+    for(let i=0;i<L.n;i++){
+      const base=(i/L.n)*6.283+li*0.62+rnd(-.05,.05); // spiral phyllotaxis offset
+      const NU=13,NV=11;
+      for(let iu=0;iu<NU;iu++)for(let iv=0;iv<NV;iv++){
+        const u=iu/(NU-1)*2-1;          // across petal -1..1
+        const v=iv/(NV-1);              // base -> tip 0..1
+        // petal outline: narrow base, wide middle, rounded ruffled tip
+        const outline=Math.sin(Math.min(1,v*1.15)*Math.PI*.72);
+        if(Math.abs(u)>outline)continue;
+        const theta=base+u*L.width*(0.35+0.65*v);
+        // spine curve: rises, then opens outward / droops for outer layers
+        const bend=L.open*v*v;
+        const rad=L.r0+L.len*Math.sin(bend)*v+L.len*.25*v;
+        let y=bloomY+L.h*Math.cos(bend*.85)*v;
+        // cupping: edges curl up (inner) / back (outer); tip ruffle
+        y+= (1-Math.abs(u))*-0.012 + u*u*(li<3?0.05:-0.035)*v;
+        y+= Math.sin(u*9+base*3)*0.012*v*v*v;      // ruffled rim
+        const rr=rad+Math.sin(u*7)*0.008*v;
+        const x=Math.cos(theta)*rr, z=Math.sin(theta)*rr;
+        const shade=L.shade*(0.82+0.28*v)*(1-Math.abs(u)*.12);
+        add(x/2,y/2-.02,z/2,Math.min(255,shade),0,-theta+Math.PI/2);
+      }
+    }
+  });
+  // ---- calyx bulb + sepals under the bloom ----
+  for(let i=0;i<260;i++){
+    const th=Math.random()*6.283,ph=Math.random()*Math.PI*.62;
+    const rr=.085*Math.sin(ph)+.012;
+    add(Math.cos(th)*rr/2,(bloomY-.03-Math.cos(ph)*.11)/2,Math.sin(th)*rr/2,
+        0,150,-th,8);
   }
+  for(let i=0;i<5;i++){
+    const base=i/5*6.283+.4;
+    for(let iv=0;iv<14;iv++)for(let iu=0;iu<5;iu++){
+      const v=iv/13,u=iu/4*2-1;
+      if(Math.abs(u)>1-v*.85)continue;
+      const th=base+u*.16*(1-v*.5);
+      const rr=.05+v*.30;
+      const y=bloomY-.06-Math.sin(v*1.9)*.20+v*v*.10; // point down, tip flicks up
+      add(Math.cos(th)*rr/2,y/2,Math.sin(th)*rr/2,0,165,-th,8);
+    }
+  }
+  // ---- curved stem ----
+  const stemPt=t=>({x:Math.sin(t*2.4)*.045*(1-t*.4),y:bloomY-.12-t*1.05,z:Math.cos(t*2.0)*.02});
+  for(let i=0;i<550;i++){
+    const t=Math.random(),c=stemPt(t),a=Math.random()*6.283,rr=.016*(1-t*.25);
+    add((c.x+Math.cos(a)*rr)/2,c.y/2,(c.z+Math.sin(a)*rr)/2,0,140,a,7.5);
+  }
+  // thorns
+  for(const t of[.25,.48,.7]){
+    const c=stemPt(t),dir=t<.5?1:-1;
+    for(let i=0;i<40;i++){
+      const v=Math.random();
+      add((c.x+dir*v*.07)/2,(c.y+v*.035)/2,c.z/2,0,120,dir,7);
+    }
+  }
+  // ---- leaves: pointed oval, folded along midrib, serrated edge ----
+  const leaf=(t,dir,len,tilt)=>{
+    const c=stemPt(t);
+    for(let iu=0;iu<16;iu++)for(let iv=0;iv<11;iv++){
+      const u=iu/15;                    // stem -> tip
+      const v=iv/10*2-1;                // across
+      const outline=Math.sin(Math.PI*Math.pow(u,.8))*(1-Math.abs(Math.sin(u*40))*.08);
+      if(Math.abs(v)>outline)continue;
+      const x=c.x+dir*u*len;
+      const y=c.y+Math.sin(u*2.2)*.05-u*u*.14+Math.abs(v)*.045; // arch + V-fold
+      const z=c.z+v*.13*outline+u*tilt;
+      add(x/2,y/2,z/2,0,175+u*40,dir>0?-.5:2.6,8);
+    }
+  };
+  leaf(.34,-1,.34,.10);leaf(.55,1,.38,-.08);leaf(.76,-1,.30,.06);
 }
 function resize(){
   DPR=Math.min(devicePixelRatio||1,2);
@@ -225,8 +258,8 @@ function buildBuffers(){
     let col;
     if(p.gr>p.r)col=[(26+p.gr*.16)/255,(88+p.gr*.38)/255,48/255];
     else{const v=p.r/255;col=[(140+v*115)/255,(26+v*70)/255,(52+v*80)/255];}
-    const cx=p.x*2.0,cy=-(p.y+.02)*2.0,cz=p.z;
-    const w=0.105*(p.size/9.5),h=w*0.19;
+    const cx=p.x*2.0,cy=p.y*2.0+.06,cz=p.z*2.0;
+    const w=0.082*(p.size/9.5),h=w*0.19;
     const cell=[(p.pIdx%8)*0.125,((p.pIdx/8)|0)*0.0625];
     const corners=[[-w,-h],[w,-h],[-w,h],[w,h]];
     const order=[0,1,2,2,1,3];
@@ -295,7 +328,7 @@ cv.addEventListener('wheel',e=>{
   e.preventDefault();
   view.s=Math.min(6,Math.max(.6,view.s*(e.deltaY<0?1.12:0.89)));
 },{passive:false});
-cv.addEventListener('dblclick',()=>view={s:1,yaw:-0.35,pitch:0.18,vyaw:0,vpitch:0});
+cv.addEventListener('dblclick',()=>view={s:1,yaw:-0.35,pitch:0.55,vyaw:0,vpitch:0});
 document.getElementById('bloom').onclick=()=>{start=performance.now();};
 document.getElementById('q').addEventListener('input',e=>{
   highlight=e.target.value.trim().toLowerCase();
